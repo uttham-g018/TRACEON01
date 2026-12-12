@@ -206,10 +206,6 @@ Start the FastAPI backend and React development server using the commands specif
 - Integration with monitoring and alerting platforms.
 - Enhanced incident reporting.
 
-## Project Repository
-
-**GitHub:** https://github.com/uttham-g018/TRACEON
-
 ## Project Objective
 
 TRACEON aims to bridge the gap between raw system logs and actionable engineering insights by combining intelligent preprocessing with AI-assisted incident investigation.

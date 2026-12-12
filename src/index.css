@@ -1,0 +1,143 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+@import "@xyflow/react/dist/style.css";
+
+@layer base {
+  :root {
+    --font-display: 'Archivo', system-ui, -apple-system, sans-serif;
+    --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    --paper: #fcfbf7;
+    --surface-subtle: #f5f3ec;
+    --surface-card: #ffffff;
+    --line: rgba(15, 23, 42, 0.11);
+    --ink: #0f172a;
+    --muted: #475569;
+    --accent-cyan: #2563eb;
+    --accent-amber: #d97706;
+  }
+
+  .dark {
+    --paper: #08090c;
+    --surface-subtle: #0d1017;
+    --surface-card: #0f131c;
+    --line: rgba(244, 241, 235, 0.12);
+    --ink: #f4f1eb;
+    --muted: #9ca3af;
+    --accent-cyan: #22d3ee;
+    --accent-amber: #fd9c36;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+/* Architectural hairline & schematic backdrop utilities */
+.border-hairline {
+  border-color: var(--line);
+}
+
+.bg-paper {
+  background-color: var(--paper);
+}
+
+.bg-paper-subtle {
+  background-color: var(--surface-subtle);
+}
+
+.bg-paper-card {
+  background-color: var(--surface-card);
+}
+
+.architectural-grid {
+  background-image:
+    linear-gradient(to right, var(--line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--line) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+
+.schematic-draw {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+  animation: trace-draw 1.4s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes trace-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.48);
+}
+
+.react-flow__attribution {
+  display: none !important;
+}
+
+.dark .react-flow__controls-button {
+  background-color: #0f131c;
+  border-color: rgba(244, 241, 235, 0.14);
+  color: #e2e8f0;
+  fill: #e2e8f0;
+}
+
+.dark .react-flow__controls-button:hover {
+  background-color: #171d2a;
+}
+
+.dark .react-flow__minimap {
+  background-color: #0f131c;
+  border: 1px solid rgba(244, 241, 235, 0.14);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .schematic-draw {
+    animation: none !important;
+    stroke-dashoffset: 0 !important;
+  }
+}

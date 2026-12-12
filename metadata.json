@@ -1,0 +1,6 @@
+{
+  "name": "TRACEON",
+  "description": "From Log Chaos to Root-Cause Clarity. AI-powered incident investigation, log compression, causal topology, and engineering copilot.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

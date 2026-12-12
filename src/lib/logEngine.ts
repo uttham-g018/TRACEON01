@@ -88,6 +88,30 @@ function tryParseJsonLog(line: string): Partial<{
   }
 }
 
+function parseCsvRow(line: string): string[] {
+  const fields: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      fields.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  fields.push(current.trim());
+  return fields;
+}
+
 export function parseRawLogs(
   rawText: string,
   options?: {
@@ -99,9 +123,77 @@ export function parseRawLogs(
   const rawLines = rawText.split(/\r?\n/);
   const parsed: ParsedLogLine[] = [];
 
-  for (let i = 0; i < rawLines.length; i++) {
+  // Detect structured CSV header (e.g., LineId,Date,Time,Pid,Level,Component,Content,...)
+  let csvColumns: Record<string, number> | null = null;
+  let startIdx = 0;
+  const firstNonEmptyIdx = rawLines.findIndex((l) => l.trim().length > 0);
+  if (firstNonEmptyIdx >= 0) {
+    const headerCols = parseCsvRow(rawLines[firstNonEmptyIdx]).map((h) => h.toLowerCase());
+    if (
+      headerCols.length >= 4 &&
+      (headerCols.includes('content') || headerCols.includes('message') || headerCols.includes('eventtemplate')) &&
+      (headerCols.includes('level') || headerCols.includes('severity') || headerCols.includes('component'))
+    ) {
+      csvColumns = {};
+      headerCols.forEach((name, idx) => {
+        csvColumns![name] = idx;
+      });
+      startIdx = firstNonEmptyIdx + 1;
+    }
+  }
+
+  for (let i = startIdx; i < rawLines.length; i++) {
     const line = rawLines[i];
     if (!line.trim()) continue;
+
+    if (csvColumns) {
+      const cols = parseCsvRow(line);
+      const lineNumber = i + 1;
+      const getCol = (...names: string[]) => {
+        for (const n of names) {
+          const idx = csvColumns![n];
+          if (typeof idx === 'number' && cols[idx] !== undefined && cols[idx] !== '') {
+            return cols[idx];
+          }
+        }
+        return '';
+      };
+
+      const rawTime = getCol('time', 'timestamp', 'ts');
+      const rawDate = getCol('date');
+      const formattedTime = /^\d{6}$/.test(rawTime)
+        ? `${rawTime.slice(0, 2)}:${rawTime.slice(2, 4)}:${rawTime.slice(4, 6)}`
+        : rawTime;
+      const timestamp =
+        formattedTime ||
+        rawDate ||
+        `00:${String(Math.floor(lineNumber / 60)).padStart(2, '0')}:${String(lineNumber % 60).padStart(2, '0')}`;
+
+      const rawSvc = getCol('component', 'service', 'svc', 'app', 'logger');
+      const shortSvc = rawSvc.includes('$') ? rawSvc.split('$').pop() || rawSvc : rawSvc;
+      const service = (shortSvc.includes('.') ? shortSvc.split('.').pop() : shortSvc) || 'app-runtime';
+      const content = getCol('content', 'message', 'msg', 'eventtemplate') || line;
+      const levelRaw = getCol('level', 'severity', 'lvl');
+      let severity = normalizeSeverity(levelRaw);
+      if (!levelRaw || severity === 'INFO') {
+        if (/\b(exception|timeout|panic|oomkilled|refused|deadlock|fatal|error|failed)\b/i.test(content)) {
+          severity = 'ERROR';
+        }
+      }
+
+      parsed.push({
+        id: `log-${lineNumber}`,
+        lineNumber,
+        timestamp,
+        bucketLabel: extractBucketLabel(timestamp, parsed.length, rawLines.length),
+        service,
+        severity,
+        message: content,
+        template: templatizeMessage(content),
+        raw: line,
+      });
+      continue;
+    }
 
     // Attach stack-trace / indented continuation lines to previous log entry
     const isStackContinuation =

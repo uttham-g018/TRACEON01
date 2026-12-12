@@ -53,6 +53,18 @@ const SEVERITY_COLORS: Record<LogSeverity, string> = {
   DEBUG: '#64748b',
 };
 
+function sanitizeApiError(raw?: string | null): string {
+  if (!raw) return 'Analysis could not finish right now. Please try again.';
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') || /RESOURCE_EXHAUSTED|quota exceeded|"code":429/i.test(trimmed)) {
+    return 'Daily free AI limit reached. Your logs were still parsed locally below—try AI analysis again later or use a billing-enabled key in Settings > Secrets.';
+  }
+  if (/API_KEY_INVALID|PERMISSION_DENIED/i.test(trimmed)) {
+    return 'Check your Gemini API key in Settings > Secrets.';
+  }
+  return trimmed.length > 220 ? `${trimmed.slice(0, 220)}...` : trimmed;
+}
+
 export const LogAnalyzerPage: React.FC<LogAnalyzerPageProps> = ({
   activeIncident,
   theme,
@@ -166,24 +178,23 @@ export const LogAnalyzerPage: React.FC<LogAnalyzerPageProps> = ({
       };
 
       if (!response.ok || !payload.incident) {
-        setApiError(payload.error || 'Analysis failed.');
-        // Even if Gemini API returned an error (e.g. missing key), load deterministic parsed metrics cleanly labeled partial
+        const cleanMsg = sanitizeApiError(payload.error);
+        setApiError(cleanMsg);
+        // Even if Gemini API returned an error (e.g. missing key or rate limit), load deterministic parsed metrics cleanly labeled partial
         if (payload.parsedLogs && payload.metrics) {
           const partialIncident: IncidentAnalysis = {
             id: `inc-parsed-${Date.now()}`,
-            title: titleInput.trim() || 'Deterministic Parsed Log Stream (AI Unavailable)',
+            title: titleInput.trim() || 'Parsed Log Stream (Local Analysis)',
             severity: payload.metrics.severityCounts.FATAL > 0 ? 'P1' : 'P2',
             status: 'Investigating',
             sourceType,
-            sourceLabel: `${sourceLabel} · Deterministic Parse Only`,
+            sourceLabel: `${sourceLabel} · Local Parse`,
             createdAt: new Date().toISOString(),
             durationLabel: `${Math.max(1, payload.metrics.timeSeries.length * 2)}m window`,
-            summary:
-              payload.error ||
-              'Log lines were parsed and clustered locally. Configure GEMINI_API_KEY to enable AI root-cause synthesis.',
+            summary: cleanMsg,
             confidence: 0,
             aiStatus: 'error',
-            aiError: payload.error,
+            aiError: cleanMsg,
             rawLogs,
             parsedLogs: payload.parsedLogs,
             metrics: payload.metrics,
@@ -462,12 +473,19 @@ export const LogAnalyzerPage: React.FC<LogAnalyzerPageProps> = ({
             </button>
 
             {apiError && (
-              <div className="rounded-lg border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <div>
-                  <div className="font-semibold">Notice</div>
-                  <div className="mt-0.5">{apiError}</div>
+              <div className="rounded-lg border border-amber-300 dark:border-[#fd9c36]/40 bg-amber-50 dark:bg-[#fd9c36]/10 p-3 text-xs text-amber-900 dark:text-[#f4f1eb] flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-[#fd9c36]" />
+                  <div>{apiError}</div>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setApiError(null)}
+                  aria-label="Dismiss message"
+                  className="text-xs opacity-60 hover:opacity-100 px-1 cursor-pointer"
+                >
+                  ×
+                </button>
               </div>
             )}
           </div>

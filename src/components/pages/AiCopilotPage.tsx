@@ -19,6 +19,18 @@ interface AiCopilotPageProps {
   onConsumeInitialPrompt?: () => void;
 }
 
+function sanitizeCopilotError(raw?: string | null): string {
+  if (!raw) return 'AI Copilot could not reply right now. Please try again.';
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') || /RESOURCE_EXHAUSTED|quota exceeded|"code":429/i.test(trimmed)) {
+    return 'Daily free AI limit reached. Wait a few minutes before trying again, or add a billing-enabled key in Settings > Secrets.';
+  }
+  if (/API_KEY_INVALID|PERMISSION_DENIED/i.test(trimmed)) {
+    return 'Check your Gemini API key in Settings > Secrets.';
+  }
+  return trimmed.length > 220 ? `${trimmed.slice(0, 220)}...` : trimmed;
+}
+
 export const AiCopilotPage: React.FC<AiCopilotPageProps> = ({
   incident,
   initialPrompt,
@@ -84,7 +96,7 @@ export const AiCopilotPage: React.FC<AiCopilotPageProps> = ({
       };
 
       if (!response.ok) {
-        setErrorMsg(payload.error || 'Copilot failed to respond.');
+        setErrorMsg(sanitizeCopilotError(payload.error));
         return;
       }
 
@@ -292,9 +304,19 @@ export const AiCopilotPage: React.FC<AiCopilotPageProps> = ({
           )}
 
           {errorMsg && (
-            <div className="rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 p-3.5 text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <div>{errorMsg}</div>
+            <div className="rounded-xl border border-amber-300 dark:border-[#fd9c36]/40 bg-amber-50 dark:bg-[#fd9c36]/10 p-3.5 text-xs text-amber-900 dark:text-[#f4f1eb] flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-[#fd9c36]" />
+                <div>{errorMsg}</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setErrorMsg(null)}
+                aria-label="Dismiss message"
+                className="text-xs opacity-60 hover:opacity-100 px-1 cursor-pointer"
+              >
+                ×
+              </button>
             </div>
           )}
 

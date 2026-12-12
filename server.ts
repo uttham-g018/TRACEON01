@@ -27,6 +27,98 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+function extractErrorInfo(err: unknown): { code: number; raw: string } {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  let code = (err as { status?: number; code?: number })?.status ?? (err as { code?: number })?.code ?? 500;
+
+  // Attempt to unwrap SDK JSON error message without leaking raw JSON to the client
+  if (raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: { code?: number; status?: string; message?: string } };
+      if (typeof parsed?.error?.code === 'number') {
+        code = parsed.error.code;
+      }
+    } catch {
+      // ignore non-JSON
+    }
+  }
+  if (/429|RESOURCE_EXHAUSTED|quota exceeded/i.test(raw)) code = 429;
+  else if (/403|PERMISSION_DENIED/i.test(raw)) code = 403;
+  else if (/API_KEY_INVALID|invalid api key/i.test(raw)) code = 400;
+  else if (/404|NOT_FOUND/i.test(raw)) code = 404;
+  else if (/503|UNAVAILABLE|overloaded/i.test(raw)) code = 503;
+
+  return { code: typeof code === 'number' ? code : 500, raw };
+}
+
+function formatGeminiError(err: unknown, context: 'analyze' | 'copilot'): { statusCode: number; message: string } {
+  const { code } = extractErrorInfo(err);
+  if (code === 429) {
+    return {
+      statusCode: 429,
+      message:
+        context === 'analyze'
+          ? 'Daily free AI limit reached. Your logs were still parsed locally below—try AI analysis again later or use a billing-enabled key in Settings > Secrets.'
+          : 'Daily free AI limit reached. Please wait a bit before asking another question, or add a billing-enabled key in Settings > Secrets.',
+    };
+  }
+  if (code === 403 || code === 400) {
+    return {
+      statusCode: code,
+      message: 'The Gemini API key is invalid or missing permissions. Check your key in Settings > Secrets.',
+    };
+  }
+  if (code === 404) {
+    return {
+      statusCode: 502,
+      message: 'The AI model is currently unavailable. Please try again shortly.',
+    };
+  }
+  return {
+    statusCode: 503,
+    message:
+      context === 'analyze'
+        ? 'AI analysis could not finish right now, so local log parsing is shown below. Please try again in a moment.'
+        : 'AI Copilot could not reply right now. Please try again in a moment.',
+  };
+}
+
+async function generateWithModelFallback(
+  ai: GoogleGenAI,
+  request: {
+    contents: string;
+    systemInstruction: string;
+    responseSchema: Record<string, unknown>;
+  }
+) {
+  const buildConfig = (thinkingLevel: ThinkingLevel) => ({
+    thinkingConfig: { thinkingLevel },
+    systemInstruction: request.systemInstruction,
+    responseMimeType: 'application/json',
+    responseSchema: request.responseSchema,
+  });
+
+  try {
+    return await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: request.contents,
+      config: buildConfig(ThinkingLevel.LOW),
+    });
+  } catch (primaryErr) {
+    const { code } = extractErrorInfo(primaryErr);
+    // On quota/rate-limit, availability, or model errors, retry with the secondary free-tier model
+    if (code === 429 || code === 503 || code === 404 || code === 500) {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      return await ai.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: request.contents,
+        config: buildConfig(ThinkingLevel.MINIMAL),
+      });
+    }
+    throw primaryErr;
+  }
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
@@ -35,42 +127,42 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.post('/api/analyze-logs', async (req, res) => {
+  const body = (req.body ?? {}) as {
+    rawLogs?: string;
+    title?: string;
+    sourceType?: 'live_upload' | 'live_paste';
+    sourceLabel?: string;
+    config?: Partial<AnalysisConfig>;
+  };
+
+  const rawLogs = typeof body.rawLogs === 'string' ? body.rawLogs.trim() : '';
+  if (!rawLogs) {
+    res.status(400).json({ error: 'Please provide log content to analyze.' });
+    return;
+  }
+
+  const config: AnalysisConfig = {
+    deduplicationLevel: body.config?.deduplicationLevel === 'aggressive' ? 'aggressive' : 'standard',
+    anomalySensitivity: body.config?.anomalySensitivity === 'high' ? 'high' : 'balanced',
+    includeRemediation: body.config?.includeRemediation !== false,
+    serviceFilter: body.config?.serviceFilter,
+    severityFilter: body.config?.severityFilter,
+    timeRange: body.config?.timeRange,
+  };
+
+  // 1. Always run deterministic parsing, clustering, and token compression first
+  const { parsedLogs, metrics } = parseRawLogs(rawLogs, {
+    serviceFilter: config.serviceFilter,
+    severityFilter: config.severityFilter,
+    deduplicationLevel: config.deduplicationLevel,
+  });
+
+  if (parsedLogs.length === 0) {
+    res.status(400).json({ error: 'No log lines could be parsed from the input.' });
+    return;
+  }
+
   try {
-    const body = req.body as {
-      rawLogs?: string;
-      title?: string;
-      sourceType?: 'live_upload' | 'live_paste';
-      sourceLabel?: string;
-      config?: Partial<AnalysisConfig>;
-    };
-
-    const rawLogs = typeof body.rawLogs === 'string' ? body.rawLogs.trim() : '';
-    if (!rawLogs) {
-      res.status(400).json({ error: 'Please provide log content to analyze.' });
-      return;
-    }
-
-    const config: AnalysisConfig = {
-      deduplicationLevel: body.config?.deduplicationLevel === 'aggressive' ? 'aggressive' : 'standard',
-      anomalySensitivity: body.config?.anomalySensitivity === 'high' ? 'high' : 'balanced',
-      includeRemediation: body.config?.includeRemediation !== false,
-      serviceFilter: body.config?.serviceFilter,
-      severityFilter: body.config?.severityFilter,
-      timeRange: body.config?.timeRange,
-    };
-
-    // 1. Always run deterministic parsing, clustering, and token compression first
-    const { parsedLogs, metrics } = parseRawLogs(rawLogs, {
-      serviceFilter: config.serviceFilter,
-      severityFilter: config.severityFilter,
-      deduplicationLevel: config.deduplicationLevel,
-    });
-
-    if (parsedLogs.length === 0) {
-      res.status(400).json({ error: 'No log lines could be parsed from the input.' });
-      return;
-    }
-
     const compressedContext = metrics.clusters
       .slice(0, 35)
       .map(
@@ -92,7 +184,7 @@ app.post('/api/analyze-logs', async (req, res) => {
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured in environment secrets. Deterministic log metrics were parsed, but AI synthesis could not run.',
+        error: 'No Gemini API key is configured. Add one in Settings > Secrets to enable AI analysis.',
         parsedLogs,
         metrics,
       });
@@ -116,17 +208,13 @@ ${compressedContext}
 --- CRITICAL & ERROR LOG LINES ---
 ${criticalLines || parsedLogs.slice(0, 25).map((l) => `L${l.lineNumber} [${l.timestamp}] [${l.severity}] [${l.service}] ${l.message}`).join('\n')}`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const response = await generateWithModelFallback(ai, {
       contents: prompt,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        systemInstruction:
-          'You produce accurate, evidence-backed incident root-cause analyses strictly grounded in the supplied logs. Always return populated arrays for rootCauseHypotheses, timeline, anomalies, consequences, evidenceGraph, serviceTopology, remediations, suggestedInvestigationSteps, and suggestedCopilotQuestions. Use integers 0-100 for probability and confidence.',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          required: [
+      systemInstruction:
+        'You produce accurate, evidence-backed incident root-cause analyses strictly grounded in the supplied logs. Always return populated arrays for rootCauseHypotheses, timeline, anomalies, consequences, evidenceGraph, serviceTopology, remediations, suggestedInvestigationSteps, and suggestedCopilotQuestions. Use integers 0-100 for probability and confidence.',
+      responseSchema: {
+        type: Type.OBJECT,
+        required: [
             'title',
             'severity',
             'status',
@@ -308,10 +396,9 @@ ${criticalLines || parsedLogs.slice(0, 25).map((l) => `L${l.lineNumber} [${l.tim
               type: Type.ARRAY,
               items: { type: Type.STRING },
             },
-            suggestedCopilotQuestions: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
+          suggestedCopilotQuestions: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
           },
         },
       },
@@ -412,8 +499,12 @@ ${criticalLines || parsedLogs.slice(0, 25).map((l) => `L${l.lineNumber} [${l.tim
 
     res.json({ incident });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Failed to analyze logs with Gemini API';
-    res.status(500).json({ error: message });
+    const friendly = formatGeminiError(err, 'analyze');
+    res.status(friendly.statusCode).json({
+      error: friendly.message,
+      parsedLogs,
+      metrics,
+    });
   }
 });
 
@@ -429,7 +520,7 @@ app.post('/api/copilot', async (req, res) => {
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured in Settings > Secrets. Add a Gemini API key to use AI Copilot.',
+        error: 'No Gemini API key is configured. Add one in Settings > Secrets to use AI Copilot.',
       });
       return;
     }
@@ -443,62 +534,57 @@ app.post('/api/copilot', async (req, res) => {
     const mode = body.mode ?? 'chat';
     const evidenceLines = (inc.parsedLogs ?? [])
       .filter((l) => l.severity === 'FATAL' || l.severity === 'ERROR' || l.severity === 'WARN')
-      .slice(0, 35)
+      .slice(0, 25)
       .map((l) => `L${l.lineNumber} [${l.timestamp}] [${l.severity}] [${l.service}] ${l.message}`)
       .join('\n');
 
-    const systemContext = `You are TRACEON Copilot, an expert Principal SRE & Distributed Systems Incident Investigator.
+    const systemContext = `You are TRACEON Copilot, an expert SRE & Distributed Systems Incident Investigator.
 You are analyzing this specific incident:
 - Title: ${inc.title}
 - Severity: ${inc.severity} | Status: ${inc.status} | Source: ${inc.sourceLabel}
 - Summary: ${inc.summary}
 - Root-Cause Hypotheses: ${JSON.stringify(inc.rootCauseHypotheses ?? [])}
-- Timeline Events: ${JSON.stringify((inc.timeline ?? []).slice(0, 10))}
+- Timeline Events: ${JSON.stringify((inc.timeline ?? []).slice(0, 8))}
 - Consequences: ${JSON.stringify(inc.consequences ?? [])}
 - Key Log Lines:
 ${evidenceLines}
 
 Mode: ${mode}.
-If mode is 'postmortem', format a crisp executive + engineering postmortem (Impact, Root Cause, Timeline, Detection, Corrective Actions).
-If mode is 'runbook', format concrete step-by-step mitigation commands, verification checks, and rollback criteria.
-Always cite specific log line numbers (e.g., L5, L11) and service names from the incident context.`;
+If mode is 'postmortem', write a clear incident report (Impact, Root Cause, Timeline, Detection, Fixes).
+If mode is 'runbook', provide step-by-step fix and check commands plus rollback steps.
+Always cite specific log line numbers (e.g., L5, L11) and service names from the incident.`;
 
     const historyText = (body.messages ?? [])
       .slice(-6)
       .map((m) => `${m.role.toUpperCase()}: ${m.content}`)
       .join('\n\n');
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const response = await generateWithModelFallback(ai, {
       contents: `${historyText ? `Previous conversation:\n${historyText}\n\n` : ''}USER QUESTION: ${body.question}`,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        systemInstruction: systemContext,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          required: ['answerMarkdown', 'citations', 'followUpQuestions'],
-          properties: {
-            answerMarkdown: {
-              type: Type.STRING,
-              description: 'Clear, technical markdown response grounded in the active incident evidence.',
-            },
-            citations: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                required: ['service', 'snippet'],
-                properties: {
-                  lineNumber: { type: Type.INTEGER },
-                  service: { type: Type.STRING },
-                  snippet: { type: Type.STRING },
-                },
+      systemInstruction: systemContext,
+      responseSchema: {
+        type: Type.OBJECT,
+        required: ['answerMarkdown', 'citations', 'followUpQuestions'],
+        properties: {
+          answerMarkdown: {
+            type: Type.STRING,
+            description: 'Clear, technical markdown response grounded in the active incident evidence.',
+          },
+          citations: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              required: ['service', 'snippet'],
+              properties: {
+                lineNumber: { type: Type.INTEGER },
+                service: { type: Type.STRING },
+                snippet: { type: Type.STRING },
               },
             },
-            followUpQuestions: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
+          },
+          followUpQuestions: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
           },
         },
       },
@@ -516,8 +602,8 @@ Always cite specific log line numbers (e.g., L5, L11) and service names from the
       followUpQuestions: parsed.followUpQuestions || [],
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Copilot request failed.';
-    res.status(500).json({ error: message });
+    const friendly = formatGeminiError(err, 'copilot');
+    res.status(friendly.statusCode).json({ error: friendly.message });
   }
 });
 
